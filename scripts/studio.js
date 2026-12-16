@@ -25,6 +25,9 @@ export function initStudio(heroScene) {
       min_sim: 0.25,
       rewrite: true,
       strict: false,
+      web_search: true,
+      web_sources: 8,
+      read_pages: true,
       api_key: "",
     },
     busy: false,
@@ -71,6 +74,9 @@ export function initStudio(heroScene) {
   const knobTopK = document.getElementById("knob-topk");
   const knobMinSim = document.getElementById("knob-minsim");
   const knobRewrite = document.getElementById("knob-rewrite");
+  const knobReadPages = document.getElementById("knob-read-pages");
+  const knobWebSources = document.getElementById("knob-web-sources");
+  const studioWebSearch = document.getElementById("studio-web-search");
   const knobStrict = document.getElementById("knob-strict");
   const knobKey = document.getElementById("knob-key");
   const knobChunk = document.getElementById("knob-chunk");
@@ -166,20 +172,53 @@ export function initStudio(heroScene) {
     if (!sources || !sources.length) return null;
     const details = document.createElement("details");
     details.className = "clues-details";
+    if (sources.some((s) => s.kind === "web")) {
+      details.open = true;
+    }
     const summary = document.createElement("summary");
-    summary.textContent = `Secret Clues Used (${sources.length})`;
+    summary.textContent = `Sources & Web Links (${sources.length})`;
     details.appendChild(summary);
 
     sources.forEach((s, idx) => {
       const item = document.createElement("div");
       item.className = "clue-item";
-      const loc = s.page ? `Page ${s.page}` : "Full story";
-      const score =
-        s.semantic !== null && s.semantic !== undefined
-          ? `Match ${s.semantic.toFixed(2)}`
-          : `Word score ${Number(s.keyword || 0).toFixed(2)}`;
-      const head = document.createElement("strong");
-      head.textContent = `Clue #${idx + 1} · ${s.doc} (${loc}) — ${score}`;
+      const head = document.createElement("div");
+      head.className = "clue-item__head";
+
+      if (s.kind === "web") {
+        const badge = document.createElement("span");
+        badge.className = "spec-badge";
+        badge.textContent = `[${idx + 1}] ${s.source_engine || "Web"}`;
+        head.appendChild(badge);
+
+        if (s.url && (s.url.startsWith("https://") || s.url.startsWith("http://"))) {
+          const link = document.createElement("a");
+          link.href = s.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = s.title || s.domain || s.url;
+          head.appendChild(link);
+        } else {
+          const title = document.createElement("strong");
+          title.textContent = s.title || s.domain || "Web source";
+          head.appendChild(title);
+        }
+
+        const dom = document.createElement("span");
+        dom.className = "clue-item__domain";
+        dom.textContent = `${s.domain || "web"}${s.read_full_page ? " (page read)" : ""}`;
+        head.appendChild(dom);
+      } else {
+        const loc = s.page ? `Page ${s.page}` : "Full story";
+        const score =
+          s.semantic !== null && s.semantic !== undefined
+            ? `Match ${s.semantic.toFixed(2)}`
+            : `Word score ${Number(s.keyword || 0).toFixed(2)}`;
+        const strong = document.createElement("strong");
+        strong.textContent = `Clue #${idx + 1} · ${s.doc} (${loc}) — ${score}`;
+        head.appendChild(strong);
+      }
+
       const body = document.createElement("p");
       body.style.margin = "0.3rem 0 0";
       body.textContent = s.text.length > 420 ? `${s.text.slice(0, 420)}...` : s.text;
@@ -275,11 +314,15 @@ export function initStudio(heroScene) {
         for (const evt of events) {
           if (!evt.startsWith("data: ")) continue;
           const payload = JSON.parse(evt.slice(6));
-          if (payload.type === "meta") {
+          if (payload.type === "status") {
+            if (!accumulated) botUi.body.textContent = payload.message;
+          } else if (payload.type === "meta") {
             botMsg.sources = payload.sources || [];
             const node = buildSourcesNode(botMsg.sources);
             if (node) botUi.cluesSlot.appendChild(node);
+            const webCount = (payload.web_domains || []).length;
             botUi.meta.textContent =
+              (webCount ? `Searched ${webCount} websites (read ${payload.pages_read || 0} pages) · ` : "") +
               `Context: ~${payload.input_tokens_estimate} / ${payload.context_window_tokens} estimated tokens ` +
               `(${payload.max_output_tokens} answer reserved; ${payload.sources_used} clues, ` +
               `${payload.history_messages_used} memory messages)`;
@@ -287,7 +330,9 @@ export function initStudio(heroScene) {
             if (payload.sources_dropped) omitted.push(`${payload.sources_dropped} clues`);
             if (payload.history_messages_dropped) omitted.push(`${payload.history_messages_dropped} memory messages`);
             if (omitted.length) botUi.meta.textContent += ` · Left out to fit: ${omitted.join(", ")}`;
-            if (payload.query) {
+            if (payload.web_queries?.length) {
+              botUi.meta.textContent += ` · Web queries: ${payload.web_queries.join(" | ")}`;
+            } else if (payload.query) {
               botUi.meta.textContent += ` · Looked up: "${payload.query}"`;
             }
           } else if (payload.type === "token") {
@@ -387,8 +432,14 @@ export function initStudio(heroScene) {
     state.messages.forEach((m) => {
       lines.push(`## ${m.role === "user" ? "Kid" : m.buddy || state.buddy}`, m.content, "");
       if (m.sources && m.sources.length) {
-        const refs = m.sources.map((s, i) => `[${i + 1}] ${s.doc}${s.page ? ` p.${s.page}` : ""}`).join("; ");
-        lines.push(`Clues: ${refs}`, "");
+        const refs = m.sources
+          .map((s, i) =>
+            s.kind === "web"
+              ? `[${i + 1}] [${s.title || s.domain}](${s.url})`
+              : `[${i + 1}] ${s.doc}${s.page ? ` p.${s.page}` : ""}`
+          )
+          .join("; ");
+        lines.push(`Sources: ${refs}`, "");
       }
     });
     const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
@@ -475,6 +526,11 @@ export function initStudio(heroScene) {
   knobTopK?.addEventListener("input", (e) => { state.knobs.top_k = Number(e.target.value); });
   knobMinSim?.addEventListener("input", (e) => { state.knobs.min_sim = Number(e.target.value); });
   knobRewrite?.addEventListener("change", (e) => { state.knobs.rewrite = e.target.checked; });
+  knobReadPages?.addEventListener("change", (e) => { state.knobs.read_pages = e.target.checked; });
+  knobWebSources?.addEventListener("input", (e) => {
+    state.knobs.web_sources = Math.max(1, Math.min(12, Number(e.target.value) || 8));
+  });
+  studioWebSearch?.addEventListener("change", (e) => { state.knobs.web_search = e.target.checked; });
   knobStrict?.addEventListener("change", (e) => { state.knobs.strict = e.target.checked; });
   knobKey?.addEventListener("input", (e) => {
     state.knobs.api_key = e.target.value.trim();

@@ -28,9 +28,11 @@ import numpy as np
 import uvicorn
 from groq import Groq
 from starlette.applications import Starlette
-from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
+
+from web_search import research_web
 
 from context_window import fit_context_window
 
@@ -160,7 +162,6 @@ class KnowledgeBase:
         self.overlap: int = 150
         self._embedder = None
         self._embedder_checked = False
-        self.trial_bookings: list[dict] = []
 
     def get_embedder(self):
         if not self._embedder_checked:
@@ -408,17 +409,25 @@ def build_messages(
     )
     def compose(selected_history: list[dict], selected_sources: list[dict]) -> list[dict]:
         if selected_sources:
-            context = "\n\n".join(
-                f"[{i}] {s['doc']}" + (f", page {s['page']}" if s["page"] else "") + f"\n{s['text']}"
-                for i, s in enumerate(selected_sources, 1)
-            )
+            formatted = []
+            for i, s in enumerate(selected_sources, 1):
+                if s.get("kind") == "web":
+                    label = s.get("title") or s.get("domain") or "Web source"
+                    url = s.get("url") or ""
+                    engine = s.get("source_engine") or "Web"
+                    extra = " (full page excerpt)" if s.get("read_full_page") else ""
+                    formatted.append(f"[{i}] WEB ({engine}{extra}): {label}\nURL: {url}\n{s['text']}")
+                else:
+                    loc = f", page {s['page']}" if s.get("page") else ""
+                    formatted.append(f"[{i}] BACKPACK: {s['doc']}{loc}\n{s['text']}")
+            context = "\n\n".join(formatted)
             rule = (
-                "If the clues do not contain the answer, playfully tell the kid their Magic Backpack does not have that info yet. Do not guess outside the clues."
+                "Use ONLY the provided Magic Backpack clues. If they do not contain the answer, playfully say the backpack does not have that info yet."
                 if strict
-                else "Use the numbered backpack clues first when helpful and cite them inline as [1] or [2][3]. If the clues do not cover everything, cheerfully help with your own brain and say which part was not in the backpack."
+                else "Cite supporting sources inline as [1] or [2][3]. Combine facts from multiple websites when web sources are provided. If the sources do not cover something, be honest about it."
             )
-            system = f"{base} Answer using the numbered backpack clues and cite supporting clues inline as [1] or [2][3]. {rule}"
-            user = f"Magic Backpack clues:\n{context}\n\nKid's message: {prompt}"
+            system = f"{base} Answer clearly using the numbered sources below (web sites and/or Magic Backpack clues). {rule} Never invent URLs."
+            user = f"Sources:\n{context}\n\nKid's message: {prompt}"
         elif has_kb and strict:
             system = f"{base} No clue in the Magic Backpack matched this question. Tell the kid in a silly, encouraging way to try different words or turn off Backpack-only mode."
             user = prompt
@@ -437,8 +446,8 @@ async def home_page(_request) -> FileResponse:
     return FileResponse(ROOT_DIR / "index.html")
 
 
-async def trial_page(_request) -> FileResponse:
-    return FileResponse(ROOT_DIR / "trial.html")
+async def redirect_home(_request) -> RedirectResponse:
+    return RedirectResponse("/", status_code=302)
 
 
 async def api_health(_request) -> JSONResponse:
@@ -563,6 +572,22 @@ async def api_retrieve(request) -> JSONResponse:
     return JSONResponse({"ok": True, "results": results})
 
 
+async def api_web_search(request) -> JSONResponse:
+    body = await request.json()
+    query = (body.get("query") or "").strip()
+    if not query:
+        return JSONResponse({"ok": False, "message": "Enter a web search query."}, status_code=400)
+    api_key = resolve_api_key(body.get("api_key"))
+    client = Groq(api_key=api_key) if api_key else None
+    model = body.get("model") or PREFERRED_MODELS[0]
+    max_sources = max(1, min(12, int(body.get("max_sources", 8))))
+    read_pages = bool(body.get("read_pages", True))
+    report = await asyncio.to_thread(
+        research_web, query, client, model, [], max_sources, read_pages, 3
+    )
+    return JSONResponse({"ok": True, **report})
+
+
 async def api_chat(request) -> Response:
     body = await request.json()
     prompt = (body.get("prompt") or "").strip()
@@ -578,6 +603,9 @@ async def api_chat(request) -> Response:
     silliness = body.get("silliness") or "Super Goofy"
     strict = bool(body.get("strict", False))
     rewrite = bool(body.get("rewrite", True))
+    web_search = bool(body.get("web_search", True)) and not strict
+    web_sources_count = max(1, min(12, int(body.get("web_sources", 8))))
+    read_pages = bool(body.get("read_pages", True))
     mode = body.get("mode", "Hybrid")
     top_k = max(1, min(10, int(body.get("top_k", 4))))
     min_sim = float(body.get("min_sim", 0.25))
@@ -596,33 +624,65 @@ async def api_chat(request) -> Response:
 
     client = Groq(api_key=api_key)
     start = time.time()
-    search_query = prompt
-    sources: list[dict] = []
-    if KB.chunks:
-        if rewrite and history:
-            search_query = await asyncio.to_thread(condense_question, client, model, history, prompt)
-        sources = await asyncio.to_thread(KB.retrieve, search_query, top_k, mode, min_sim)
-
-    try:
-        messages, sources, context_meta = build_messages(
-            prompt,
-            history,
-            sources,
-            buddy,
-            silliness,
-            strict,
-            has_kb=bool(KB.chunks),
-            context_window_tokens=context_window_tokens,
-            max_output_tokens=max_tokens,
-        )
-    except ValueError as exc:
-        return JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
 
     async def event_stream():
+        search_query = prompt
+        web_queries: list[str] = []
+        web_domains: list[str] = []
+        pages_read = 0
+        sources: list[dict] = []
+
+        if KB.chunks:
+            yield f"data: {json.dumps({'type': 'status', 'message': 'Checking Magic Backpack clues...'})}\n\n"
+            if rewrite and history:
+                search_query = await asyncio.to_thread(condense_question, client, model, history, prompt)
+            kb_hits = await asyncio.to_thread(KB.retrieve, search_query, top_k, mode, min_sim)
+            for hit in kb_hits:
+                hit["kind"] = "doc"
+                sources.append(hit)
+
+        if web_search:
+            yield f"data: {json.dumps({'type': 'status', 'message': 'Searching across multiple websites...'})}\n\n"
+            report = await asyncio.to_thread(
+                research_web,
+                prompt,
+                client,
+                model,
+                history,
+                web_sources_count,
+                read_pages,
+                3,
+            )
+            web_queries = report["queries"]
+            web_domains = report["domains"]
+            pages_read = report["pages_read"]
+            sources.extend(report["results"])
+            status_msg = f"Checked {len(report['results'])} sources across {len(web_domains)} websites (read {pages_read} pages)"
+            yield f"data: {json.dumps({'type': 'status', 'message': status_msg})}\n\n"
+
+        try:
+            messages, fitted_sources, context_meta = build_messages(
+                prompt,
+                history,
+                sources,
+                buddy,
+                silliness,
+                strict,
+                has_kb=bool(KB.chunks),
+                context_window_tokens=context_window_tokens,
+                max_output_tokens=max_tokens,
+            )
+        except ValueError as exc:
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            return
+
         init_payload = {
             "type": "meta",
-            "sources": sources,
+            "sources": fitted_sources,
             "query": search_query if search_query != prompt else None,
+            "web_queries": web_queries,
+            "web_domains": web_domains,
+            "pages_read": pages_read,
             "model": model,
             "buddy": buddy,
             **context_meta,
@@ -655,44 +715,11 @@ async def api_chat(request) -> Response:
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
-async def api_trial(request) -> JSONResponse:
-    body = await request.json()
-    kid_name = (body.get("kid_name") or "").strip()
-    buddy = (body.get("buddy") or "").strip()
-    topic = (body.get("topic") or "").strip()
-    silliness = (body.get("silliness") or "Super Goofy").strip()
-    parent_ok = bool(body.get("parent_ok", False))
-
-    errors: dict[str, str] = {}
-    if len(kid_name) < 2:
-        errors["kid_name"] = "Please enter a nickname with at least 2 letters."
-    if buddy not in BUDDIES:
-        errors["buddy"] = "Please choose one of our four buddies."
-    if len(topic) < 3:
-        errors["topic"] = "Tell us what you want to learn or joke about (at least 3 letters)."
-    if not parent_ok:
-        errors["parent_ok"] = "Ask a grown-up to tick the safe-chat permission box."
-
-    if errors:
-        return JSONResponse({"ok": False, "errors": errors}, status_code=400)
-
-    booking = {
-        "id": f"PASS-{len(KB.trial_bookings) + 101}",
-        "kid_name": kid_name,
-        "buddy": buddy,
-        "silliness": silliness if silliness in SILLINESS_LEVELS else "Super Goofy",
-        "topic": topic,
-        "created": datetime.now().strftime("%Y-%m-%d %H:%M"),
-    }
-    KB.trial_bookings.append(booking)
-    return JSONResponse({"ok": True, "booking": booking})
-
-
 app = Starlette(
     routes=[
         Route("/", home_page),
         Route("/index.html", home_page),
-        Route("/trial.html", trial_page),
+        Route("/trial.html", redirect_home),
         Route("/api/health", api_health),
         Route("/api/models", api_models),
         Route("/api/test", api_test_connection, methods=["POST"]),
@@ -701,8 +728,8 @@ app = Starlette(
         Route("/api/docs/{name:path}", api_delete_doc, methods=["DELETE"]),
         Route("/api/rechunk", api_rechunk, methods=["POST"]),
         Route("/api/retrieve", api_retrieve, methods=["POST"]),
+        Route("/api/web-search", api_web_search, methods=["POST"]),
         Route("/api/chat", api_chat, methods=["POST"]),
-        Route("/api/trial", api_trial, methods=["POST"]),
         Mount("/styles", StaticFiles(directory=str(ROOT_DIR / "styles")), name="styles"),
         Mount("/scripts", StaticFiles(directory=str(ROOT_DIR / "scripts")), name="scripts"),
     ]

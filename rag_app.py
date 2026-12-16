@@ -47,6 +47,7 @@ import streamlit as st
 from groq import Groq
 
 from context_window import fit_context_window
+from web_search import research_web
 
 try:
     from pypdf import PdfReader
@@ -746,18 +747,26 @@ def build_messages(
     )
     def compose(selected_history: list[dict], selected_sources: list[dict]) -> list[dict]:
         if selected_sources:
-            context = "\n\n".join(
-                f"[{i}] {s['doc']}" + (f", page {s['page']}" if s["page"] else "") + f"\n{s['text']}"
-                for i, s in enumerate(selected_sources, 1)
-            )
+            formatted = []
+            for i, s in enumerate(selected_sources, 1):
+                if s.get("kind") == "web":
+                    label = s.get("title") or s.get("domain") or "Web source"
+                    url = s.get("url") or ""
+                    engine = s.get("source_engine") or "Web"
+                    extra = " (full page excerpt)" if s.get("read_full_page") else ""
+                    formatted.append(f"[{i}] WEB ({engine}{extra}): {label}\nURL: {url}\n{s['text']}")
+                else:
+                    loc = f", page {s['page']}" if s.get("page") else ""
+                    formatted.append(f"[{i}] BACKPACK: {s['doc']}{loc}\n{s['text']}")
+            context = "\n\n".join(formatted)
             rule = (
-                "If the clues do not contain the answer, playfully tell the kid their Magic Backpack doesn't have that info yet. Do not guess outside the clues."
+                "Use ONLY the provided Magic Backpack clues. If they do not contain the answer, playfully tell the kid their Magic Backpack doesn't have that info yet."
                 if cfg["strict"] else
-                "Use the numbered backpack clues first when helpful and cite them inline as [1] or [2][3]. If the clues don't cover everything, cheerfully help with your own brain and say which part wasn't in the backpack."
+                "Cite supporting sources inline as [1] or [2][3]. Combine facts from multiple websites when web sources are provided. If the sources do not cover something, say so clearly."
             )
-            system = (f"{base} Answer using the numbered backpack clues and cite supporting clues "
-                      f"inline as [1] or [2][3]. {rule}")
-            user = f"Magic Backpack clues:\n{context}\n\nKid's message: {prompt}"
+            system = (f"{base} Answer clearly using the numbered sources below (websites and/or Magic Backpack clues). "
+                      f"{rule} Never invent URLs.")
+            user = f"Sources:\n{context}\n\nKid's message: {prompt}"
         elif has_kb and cfg["strict"]:
             system = f"{base} No clue in the Magic Backpack matched this question. Tell the kid in a silly, encouraging way to try different words or turn off 'Backpack-only mode' in Nerd Knobs."
             user = prompt
@@ -797,26 +806,52 @@ def esc(value) -> str:
 def render_sources(sources: list[dict]) -> None:
     if not sources:
         return
-    with st.expander(f"Secret Clues Used ({len(sources)})"):
+    with st.expander(f"Sources & Secret Clues ({len(sources)})"):
         for i, s in enumerate(sources, 1):
-            loc = f"Page {s['page']}" if s["page"] else "Full story"
-            score = (f"Brain match {s['semantic']:.2f}" if s["semantic"] is not None
-                     else f"Word match {s['keyword']:.2f}")
             body = s["text"] if len(s["text"]) <= 700 else s["text"][:700].rsplit(" ", 1)[0] + " ..."
-            st.markdown(
-                f'<div class="src"><div class="src-head"><span class="src-n">Clue #{i}</span>'
-                f'<span class="src-doc">{esc(s["doc"])}</span><span class="src-loc">{loc}</span>'
-                f'<span class="src-score">{score}</span></div>'
-                f'<div class="src-body">{esc(body)}</div></div>',
-                unsafe_allow_html=True,
-            )
+            if s.get("kind") == "web":
+                url = s.get("url") or ""
+                safe_url = url if url.startswith(("http://", "https://")) else ""
+                title = esc(s.get("title") or s.get("domain") or "Web source")
+                title_html = (
+                    f'<a href="{esc(safe_url)}" target="_blank" rel="noopener noreferrer" '
+                    f'style="color:var(--cyan);font-weight:800;text-decoration:underline;">{title}</a>'
+                    if safe_url else f'<span class="src-doc">{title}</span>'
+                )
+                engine = esc(s.get("source_engine") or "Web")
+                dom = esc(s.get("domain") or "web")
+                read_note = " (page read)" if s.get("read_full_page") else ""
+                st.markdown(
+                    f'<div class="src"><div class="src-head"><span class="src-n">Web #{i}</span>'
+                    f'{title_html}<span class="src-loc">{engine}</span>'
+                    f'<span class="src-score">{dom}{read_note}</span></div>'
+                    f'<div class="src-body">{esc(body)}</div></div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                loc = f"Page {s['page']}" if s.get("page") else "Full story"
+                score = (f"Brain match {s['semantic']:.2f}" if s.get("semantic") is not None
+                         else f"Word match {s.get('keyword', 0.0):.2f}")
+                st.markdown(
+                    f'<div class="src"><div class="src-head"><span class="src-n">Clue #{i}</span>'
+                    f'<span class="src-doc">{esc(s["doc"])}</span><span class="src-loc">{loc}</span>'
+                    f'<span class="src-score">{score}</span></div>'
+                    f'<div class="src-body">{esc(body)}</div></div>',
+                    unsafe_allow_html=True,
+                )
 
 
 def render_meta(meta: dict | None) -> None:
     if not meta:
         return
     parts = [f"<span>Brain: {esc(meta['model'])}</span>", f"<span>Speed: {meta['latency']:.1f} s</span>"]
-    if meta.get("query"):
+    if meta.get("web_domains"):
+        parts.append(
+            f"<span>Websites: {len(meta['web_domains'])} ({meta.get('pages_read', 0)} pages read)</span>"
+        )
+    if meta.get("web_queries"):
+        parts.append(f"<span>Web queries: {esc(' | '.join(meta['web_queries']))}</span>")
+    elif meta.get("query"):
         parts.append(f"<span>Looked up: {esc(meta['query'])}</span>")
     if meta.get("context_window_tokens"):
         parts.append(
@@ -850,10 +885,12 @@ def export_markdown() -> str:
         lines += [f"## {who}", m["content"]]
         if m.get("sources"):
             refs = "; ".join(
-                f"[{i}] {s['doc']}" + (f" p.{s['page']}" if s["page"] else "")
+                (f"[{i}] [{s.get('title') or s.get('domain')}]({s.get('url')})"
+                 if s.get("kind") == "web"
+                 else f"[{i}] {s['doc']}" + (f" p.{s['page']}" if s.get("page") else ""))
                 for i, s in enumerate(m["sources"], 1)
             )
-            lines.append(f"\nClues: {refs}")
+            lines.append(f"\nSources: {refs}")
         lines.append("")
     return "\n".join(lines)
 
@@ -938,6 +975,10 @@ def sidebar() -> tuple[Groq | None, str | None, dict]:
         else:
             st.caption("Ask a grown-up for a Groq API key from console.groq.com to wake up your buddy!")
 
+        st.markdown('<p class="sb-section">Live Web Search</p>', unsafe_allow_html=True)
+        web_search = st.toggle("Search the web across many sites", value=True,
+                               help="Plans multiple queries and pulls citations from Wikipedia, Web, News, and Science.")
+
         st.markdown('<p class="sb-section">Magic Backpack (Optional)</p>', unsafe_allow_html=True)
         files = st.file_uploader("Drop homework, stories, or notes", type=SUPPORTED_TYPES,
                                  accept_multiple_files=True, key=f"uploader_{ss.uploader_key}")
@@ -945,6 +986,11 @@ def sidebar() -> tuple[Groq | None, str | None, dict]:
             ingest(files)
 
         with st.expander("Grown-Up / Nerd Knobs"):
+            st.caption("Web search tuning")
+            web_sources = st.slider("Websites per search", 2, 12, 8)
+            read_pages = st.toggle("Read full web pages", value=True,
+                                   help="Safely reads top pages for richer answers.")
+
             st.caption("Chat style")
             temperature = st.slider("Wildness (temperature)", 0.0, 1.0, 0.7, 0.05)
             context_window_tokens = st.slider("Context window (tokens)", 4096, 32768, 8192, 1024)
@@ -987,6 +1033,7 @@ def sidebar() -> tuple[Groq | None, str | None, dict]:
 
     cfg = {
         "mode": mode, "top_k": top_k, "min_sim": min_sim, "rewrite": rewrite, "strict": strict,
+        "web_search": web_search, "web_sources": web_sources, "read_pages": read_pages,
         "temperature": temperature, "max_tokens": max_tokens, "history": history_turns,
         "context_window_tokens": context_window_tokens,
         "buddy": buddy, "silliness": silliness,
@@ -1066,15 +1113,37 @@ def answer(prompt: str, client: Groq, model: str, cfg: dict) -> None:
     with st.chat_message("assistant"):
         start = time.time()
         sources, query, error = [], prompt, False
+        web_queries, web_domains, pages_read = [], [], 0
         context_meta = {}
         try:
-            if ss.chunks:
-                with st.status("Sniffing through your Magic Backpack...", expanded=False) as status:
-                    if cfg["rewrite"] and history:
-                        query = condense_question(client, model, history, prompt)
-                    sources = retrieve(query, cfg["top_k"], cfg["mode"], cfg["min_sim"])
+            if ss.chunks or (cfg["web_search"] and not cfg["strict"]):
+                with st.status("Searching for the best answers...", expanded=False) as status:
+                    if ss.chunks:
+                        status.update(label="Checking your Magic Backpack clues...")
+                        if cfg["rewrite"] and history:
+                            query = condense_question(client, model, history, prompt)
+                        kb_hits = retrieve(query, cfg["top_k"], cfg["mode"], cfg["min_sim"])
+                        for hit in kb_hits:
+                            hit["kind"] = "doc"
+                        sources.extend(kb_hits)
+                    if cfg["web_search"] and not cfg["strict"]:
+                        status.update(label="Searching across multiple websites...")
+                        report = research_web(
+                            prompt,
+                            client=client,
+                            model=model,
+                            history=history,
+                            max_sources=cfg["web_sources"],
+                            read_pages=cfg["read_pages"],
+                            max_pages_to_read=3,
+                            status_cb=lambda msg: status.update(label=msg),
+                        )
+                        web_queries = report["queries"]
+                        web_domains = report["domains"]
+                        pages_read = report["pages_read"]
+                        sources.extend(report["results"])
                     status.update(
-                        label=f"Found {len(sources)} super clue{'s' if len(sources) != 1 else ''}!",
+                        label=f"Ready! {len(sources)} sources ({len(web_domains)} websites, {pages_read} pages read)",
                         state="complete",
                     )
             messages, sources, context_meta = build_messages(
@@ -1087,8 +1156,15 @@ def answer(prompt: str, client: Groq, model: str, cfg: dict) -> None:
             error = True
             text = f"Whoopsie-daisy! My robot brain tripped over a wire: {exc}"
             st.error(text)
-        meta = {"model": model, "latency": time.time() - start,
-                "query": query if query != prompt else None, **context_meta}
+        meta = {
+            "model": model,
+            "latency": time.time() - start,
+            "query": query if query != prompt else None,
+            "web_queries": web_queries,
+            "web_domains": web_domains,
+            "pages_read": pages_read,
+            **context_meta,
+        }
         render_sources(sources)
         render_meta(meta)
 
